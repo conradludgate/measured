@@ -469,6 +469,14 @@ impl AtomicF64 {
     }
 
     #[inline]
+    pub(crate) fn inc_by_relaxed(&self, delta: f64) {
+        self.inner
+            .update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+                (f64::from_bits(bits) + delta).to_bits()
+            });
+    }
+
+    #[inline]
     pub(crate) fn dec_by(&self, delta: f64) {
         self.inc_by(-delta);
     }

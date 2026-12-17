@@ -12,52 +12,7 @@ use super::{MetricEncoding, MetricLockGuard, MetricMut, MetricType};
 use crate::label::{LabelGroup, LabelGroupSet};
 use crate::{GaugeHistogram, GaugeHistogramVec, Histogram, HistogramVec};
 
-/// The inner state of a histogram.
-///
-/// A histogram is comprised of 'buckets' where each bucket tracks a range or possible observations.
-/// For instance, an observation of 1.5 would increment a counter in the bucket `1.0..2.0`.
-/// If there is no suitable bucket, 'inf' is incremented.
-pub(crate) struct HistogramStateInner<const N: usize> {
-    /// The buckets count the number of observed values in the ranges described by [`Thresholds`]
-    buckets: [AtomicU64; N],
-    /// The number of observed values that are greater than described by [`Thresholds`]
-    inf: AtomicU64,
-    /// The accumulated sum
-    sum: AtomicF64,
-}
-
-impl<const N: usize> HistogramStateInner<N> {
-    /// Add a single observation to the [`Histogram`].
-    fn observe(&self, bucket: usize, x: f64) {
-        assert!(bucket <= N);
-        if bucket < N {
-            self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.inf.fetch_add(1, Ordering::Relaxed);
-        }
-        self.sum.inc_by(x);
-    }
-
-    /// Add a single observation to the [`Histogram`].
-    fn observe_mut(&mut self, bucket: usize, x: f64) {
-        assert!(bucket <= N);
-        if bucket < N {
-            *self.buckets[bucket].get_mut() += 1;
-        } else {
-            *self.inf.get_mut() += 1;
-        }
-        let v = self.sum.get_ex();
-        self.sum.set_mut(v + x);
-    }
-
-    fn sample(&mut self) -> HistogramSample<N> {
-        HistogramSample {
-            buckets: core::array::from_fn(|i| *self.buckets[i].get_mut()),
-            inf: *self.inf.get_mut(),
-            sum: self.sum.get_ex(),
-        }
-    }
-}
+mod lock;
 
 /// A consistent snapshot of the state of a histogram. See [`HistogramState::sample`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,19 +43,36 @@ impl<const N: usize> HistogramSample<N> {
 
 /// The state of a histogram.
 pub struct HistogramState<const N: usize> {
-    /// A rwlock over the inner histogram state.
-    /// The read lock is acquired for observations.
-    /// The write lock is acquired for sampling.
-    inner: RwLock<HistogramStateInner<N>>,
+    lock: lock::Lock,
+    sum: AtomicF64,
+    buckets: [AtomicU64; N],
+    inf: AtomicU64,
 }
 
 impl<const N: usize> HistogramState<N> {
+    /// Add a single observation to the [`Histogram`].
+    fn observe_mut(&mut self, bucket: usize, x: f64) {
+        assert!(bucket <= N);
+        if bucket < N {
+            *self.buckets[bucket].get_mut() += 1;
+        } else {
+            *self.inf.get_mut() += 1;
+        }
+        let v = self.sum.get_ex();
+        self.sum.set_mut(v + x);
+    }
+
     /// Take a consistent snapshot of the histogram.
     ///
-    /// This briefly takes the histogram's write lock, so it blocks concurrent observations
-    /// until the snapshot is taken.
+    /// This blocks new observations and waits for active ones to finish before
+    /// copying the buckets and sum.
     pub fn sample(&self) -> HistogramSample<N> {
-        self.inner.write().sample()
+        let _guard = self.lock.sample();
+        HistogramSample {
+            buckets: core::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
+            inf: self.inf.load(Ordering::Relaxed),
+            sum: self.sum.get(),
+        }
     }
 }
 
@@ -114,11 +86,10 @@ impl<const N: usize> Default for HistogramState<N> {
         #[allow(clippy::declare_interior_mutable_const)]
         const ZERO: AtomicU64 = AtomicU64::new(0);
         Self {
-            inner: RwLock::new(HistogramStateInner {
-                buckets: [ZERO; N],
-                inf: ZERO,
-                sum: AtomicF64::ZERO,
-            }),
+            lock: lock::Lock::default(),
+            sum: AtomicF64::ZERO,
+            buckets: [ZERO; N],
+            inf: ZERO,
         }
     }
 }
@@ -218,7 +189,19 @@ impl<const N: usize> HistogramState<N> {
     /// `N` is the `+Inf` bucket.
     pub(crate) fn observe_with(&self, thresholds: &Thresholds<N>, x: f64) -> usize {
         let bucket = thresholds.bucket(x);
-        self.inner.read().observe(bucket, x);
+        let guard = self.lock.observe();
+        let count = self.buckets.get(bucket).unwrap_or(&self.inf);
+        if guard.exclusive() {
+            count.store(
+                count.load(Ordering::Relaxed).wrapping_add(1),
+                Ordering::Relaxed,
+            );
+            self.sum.set(self.sum.get() + x);
+        } else {
+            count.fetch_add(1, Ordering::Relaxed);
+            // The lock provides observation ordering; the sum needs atomicity only.
+            self.sum.inc_by_relaxed(x);
+        }
         bucket
     }
 }
@@ -246,7 +229,7 @@ impl<const N: usize> HistogramMut<'_, N> {
     /// Add a single observation to the [`Histogram`].
     pub fn observe(mut self, x: f64) {
         let bucket = self.metadata().bucket(x);
-        self.inner.get_mut().observe_mut(bucket, x);
+        self.observe_mut(bucket, x);
     }
 
     /// Observe the duration in seconds

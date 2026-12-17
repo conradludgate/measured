@@ -84,3 +84,33 @@ fn sparse_removal_preserves_every_increment_in_live_or_removed_state() {
     });
     assert_eq!(removed + counters.get(Worker::Shared), 4000);
 }
+
+#[test]
+fn simultaneous_scrapes_see_whole_observations() {
+    let histogram = measured::Histogram::with_metadata(Thresholds::with_buckets([1.0]));
+    let start = Barrier::new(6);
+    thread::scope(|scope| {
+        let (histogram, start) = (&histogram, &start);
+        for value in [1.0, 2.0, 1.0, 2.0] {
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..1000 {
+                    histogram.observe(value);
+                }
+            });
+        }
+        for _ in 0..2 {
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..1000 {
+                    let sample = histogram.sample();
+                    assert_eq!(sample.sum, (sample.buckets[0] + 2 * sample.inf) as f64);
+                }
+            });
+        }
+    });
+    let sample = histogram.sample();
+    assert_eq!(sample.buckets, [2000]);
+    assert_eq!(sample.inf, 2000);
+    assert_eq!(sample.sum, 6000.0);
+}
