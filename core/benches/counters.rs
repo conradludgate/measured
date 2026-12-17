@@ -1,3 +1,6 @@
+#[cfg(feature = "thread-local")]
+mod support;
+
 use std::cell::RefCell;
 use std::hash::{BuildHasher, BuildHasherDefault};
 
@@ -11,10 +14,11 @@ use rand::{Rng, SeedableRng};
 use rustc_hash::FxHasher;
 
 fn main() {
-    divan::Divan::from_args()
+    divan::Divan::default()
         .threads([0])
         .sample_size(100000)
         .sample_count(500)
+        .config_with_args()
         .run_benches();
 }
 
@@ -34,6 +38,29 @@ fn measured(bencher: Bencher) {
         .with_inputs(|| RNG.with(|rng| get(&mut *rng.borrow_mut())))
         .bench_values(|(kind, route)| {
             counter_vec.inc(Error { kind, route });
+        });
+}
+
+#[cfg(feature = "thread-local")]
+#[divan::bench]
+fn measured_thread_local(bencher: Bencher) {
+    let error_set = ErrorsSet {
+        kind: StaticLabelSet::new(),
+        route: Rodeo::from_iter(routes()).into_reader(),
+    };
+    let counter_vec = measured::ThreadLocalCounterVec::with_label_set(error_set);
+
+    thread_local! {
+        static RNG: RefCell<SmallRng> = RefCell::new(thread_rng());
+    }
+
+    bencher
+        .with_inputs(|| RNG.with(|rng| get(&mut *rng.borrow_mut())))
+        .bench_values(|(kind, route)| {
+            counter_vec
+                .get_metric(counter_vec.with_labels(Error { kind, route }))
+                .local()
+                .inc();
         });
 }
 
@@ -186,4 +213,40 @@ struct Error<'a> {
 struct ErrorStatic {
     kind: ErrorKind,
     route: &'static str,
+}
+
+#[cfg(feature = "thread-local")]
+#[divan::bench_group]
+mod no_cardinality {
+    use divan::Bencher;
+    use measured::{Counter, ThreadLocalCounter};
+
+    #[divan::bench]
+    fn shared(bencher: Bencher) {
+        let counter = Counter::new();
+        bencher.bench(|| counter.inc());
+    }
+
+    #[divan::bench]
+    fn thread_local(bencher: Bencher) {
+        let counter = ThreadLocalCounter::new();
+        bencher.bench(|| counter.local().inc());
+    }
+}
+
+#[cfg(feature = "thread-local")]
+#[divan::bench(args = [1, 4, 12])]
+fn thread_local_read(bencher: Bencher, writers: usize) {
+    use measured::ThreadLocalCounter;
+    let counter = ThreadLocalCounter::new();
+    support::populate_shards(writers, || counter.local().inc());
+    bencher.bench(|| counter.get_metric().get());
+}
+
+#[cfg(feature = "thread-local")]
+#[divan::bench]
+fn shared_read(bencher: Bencher) {
+    let counter = measured::Counter::new();
+    counter.inc();
+    bencher.bench(|| counter.get());
 }

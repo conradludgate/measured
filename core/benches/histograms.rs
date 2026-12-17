@@ -1,5 +1,11 @@
+#[cfg(feature = "thread-local")]
+mod support;
+
 fn main() {
-    divan::Divan::from_args().threads([0]).run_benches();
+    divan::Divan::default()
+        .threads([0])
+        .config_with_args()
+        .run_benches();
 }
 
 #[divan::bench_group(sample_size = 100000, sample_count = 500)]
@@ -309,4 +315,44 @@ mod no_cardinality {
             h.observe(start.elapsed().as_secs_f64());
         });
     }
+}
+
+#[cfg(feature = "thread-local")]
+#[divan::bench_group]
+mod observations {
+    use divan::{Bencher, black_box};
+    use measured::metric::histogram::Thresholds;
+    use measured::{Histogram, ThreadLocalHistogram};
+
+    #[divan::bench]
+    fn shared(bencher: Bencher) {
+        let h = Histogram::with_metadata(Thresholds::<8>::exponential_buckets(0.001, 2.0));
+        bencher.bench(|| h.observe(black_box(0.005)));
+    }
+
+    #[divan::bench]
+    fn thread_local(bencher: Bencher) {
+        let h = ThreadLocalHistogram::with_metadata(Thresholds::<8>::exponential_buckets(0.001, 2.0));
+        bencher.bench(|| h.local().observe(black_box(0.005)));
+    }
+}
+
+#[cfg(feature = "thread-local")]
+#[divan::bench(args = [1, 4, 12])]
+fn thread_local_sample(bencher: divan::Bencher, writers: usize) {
+    use measured::ThreadLocalHistogram;
+    use measured::metric::histogram::Thresholds;
+    let h = ThreadLocalHistogram::with_metadata(Thresholds::<8>::exponential_buckets(0.001, 2.0));
+    support::populate_shards(writers, || h.local().observe(0.005));
+    bencher.bench(|| h.get_metric().sample());
+}
+
+#[cfg(feature = "thread-local")]
+#[divan::bench]
+fn shared_sample(bencher: divan::Bencher) {
+    use measured::Histogram;
+    use measured::metric::histogram::Thresholds;
+    let h = Histogram::with_metadata(Thresholds::<8>::exponential_buckets(0.001, 2.0));
+    h.observe(0.005);
+    bencher.bench(|| h.sample());
 }
