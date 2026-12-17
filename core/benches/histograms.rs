@@ -333,7 +333,7 @@ mod observations {
     #[divan::bench]
     fn thread_local(bencher: Bencher) {
         let h = ThreadLocalHistogram::with_metadata(Thresholds::<8>::exponential_buckets(0.001, 2.0));
-        bencher.bench(|| h.local().observe(black_box(0.005)));
+        bencher.bench(|| h.observe(black_box(0.005)));
     }
 }
 
@@ -343,8 +343,8 @@ fn thread_local_sample(bencher: divan::Bencher, writers: usize) {
     use measured::ThreadLocalHistogram;
     use measured::metric::histogram::Thresholds;
     let h = ThreadLocalHistogram::with_metadata(Thresholds::<8>::exponential_buckets(0.001, 2.0));
-    support::populate_shards(writers, || h.local().observe(0.005));
-    bencher.bench(|| h.get_metric().sample());
+    support::populate_shards(writers, || h.observe(0.005));
+    bencher.bench(|| h.sample());
 }
 
 #[cfg(feature = "thread-local")]
