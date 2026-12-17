@@ -42,11 +42,21 @@ impl<const N: usize> HistogramSample<N> {
 }
 
 /// The state of a histogram.
+// Keep the lock and sum in the same 16-byte block.
+#[repr(C, align(16))]
 pub struct HistogramState<const N: usize> {
     lock: lock::Lock,
     sum: AtomicF64,
     buckets: [AtomicU64; N],
     inf: AtomicU64,
+}
+
+#[test]
+fn lock_and_sum_fit_in_one_aligned_block() {
+    type State = HistogramState<8>;
+    assert_eq!(align_of::<State>(), 16);
+    assert_eq!(std::mem::offset_of!(State, lock), 0);
+    assert!(std::mem::offset_of!(State, sum) + size_of::<AtomicF64>() <= 16);
 }
 
 impl<const N: usize> HistogramState<N> {
