@@ -16,12 +16,13 @@
 //!
 //! The `measured` crate has no default features. Derive macros are always available.
 //!
-//! | Feature | Label set support |
+//! | Feature | Enables |
 //! | --- | --- |
 //! | `lasso` | `RodeoReader`, `ThreadedRodeo`; also reexports `measured::lasso` |
 //! | `paracord` | `paracord::ParaCord` |
 //! | `indexmap` | `indexmap::IndexSet` |
 //! | `phf` | `phf::OrderedSet<&'static str>` |
+//! | `thread-local` | Thread-local counters and histograms, including labeled vectors |
 //!
 //! # Export formats
 //!

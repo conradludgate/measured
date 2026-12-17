@@ -22,6 +22,8 @@ pub mod info;
 pub mod name;
 mod sparse;
 pub mod state_set;
+#[cfg(feature = "thread-local")]
+pub mod thread_local;
 
 /// Defines a metric
 pub trait MetricType: Default {
