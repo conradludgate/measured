@@ -41,11 +41,12 @@ impl<const N: usize> HistogramStateInner<N> {
     /// Add a single observation to the [`Histogram`].
     fn observe_mut(&mut self, bucket: usize, x: f64) {
         assert!(bucket <= N);
-        if bucket < N {
-            *self.buckets[bucket].get_mut() += 1;
-        } else {
-            *self.inf.get_mut() += 1;
-        }
+        let count = self
+            .buckets
+            .get_mut(bucket)
+            .unwrap_or(&mut self.inf)
+            .get_mut();
+        *count = count.wrapping_add(1);
         let v = self.sum.get_ex();
         self.sum.set_mut(v + x);
     }
@@ -89,8 +90,7 @@ impl<const N: usize> HistogramSample<N> {
 /// The state of a histogram.
 pub struct HistogramState<const N: usize> {
     /// A rwlock over the inner histogram state.
-    /// The read lock is acquired for observations.
-    /// The write lock is acquired for sampling.
+    /// Observations can share the lock. Sampling always requires exclusive access.
     inner: RwLock<HistogramStateInner<N>>,
 }
 
@@ -218,7 +218,12 @@ impl<const N: usize> HistogramState<N> {
     /// `N` is the `+Inf` bucket.
     pub(crate) fn observe_with(&self, thresholds: &Thresholds<N>, x: f64) -> usize {
         let bucket = thresholds.bucket(x);
-        self.inner.read().observe(bucket, x);
+        // Exclusive access avoids an atomic increment and a CAS loop for the sum.
+        if let Some(mut inner) = self.inner.try_write() {
+            inner.observe_mut(bucket, x);
+        } else {
+            self.inner.read().observe(bucket, x);
+        }
         bucket
     }
 }
@@ -576,5 +581,30 @@ impl<const N: usize> MetricEncoding for GaugeHistogramState<N> {
             sample.inf,
             sample.sum,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observations_wrap_with_exclusive_and_shared_access() {
+        let thresholds = Thresholds::with_buckets([1.0]);
+        let histogram = HistogramState::default();
+        {
+            let mut inner = histogram.inner.write();
+            *inner.buckets[0].get_mut() = u64::MAX;
+            *inner.inf.get_mut() = u64::MAX;
+        }
+        histogram.observe_with(&thresholds, 1.0);
+        {
+            let _reader = histogram.inner.read();
+            histogram.observe_with(&thresholds, 2.0);
+        }
+        let sample = histogram.sample();
+        assert_eq!(sample.buckets, [0]);
+        assert_eq!(sample.inf, 0);
+        assert_eq!(sample.sum, 3.0);
     }
 }
