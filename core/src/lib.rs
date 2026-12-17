@@ -329,6 +329,10 @@ pub use measured_derive::LabelGroup;
 /// ```
 pub use measured_derive::MetricGroup;
 pub use metric::group::MetricGroup;
+#[cfg(feature = "thread-local")]
+pub use metric::thread_local::{
+    ThreadLocalCounter, ThreadLocalCounterVec, ThreadLocalHistogram, ThreadLocalHistogramVec,
+};
 
 /// A [`Metric`] that counts individual observations from an event or sample stream in configurable buckets.
 /// Similar to a Summary, it also provides a sum of observations and an observation count.

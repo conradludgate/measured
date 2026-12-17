@@ -13,6 +13,7 @@ rust-version = "1.98"
 
 [features]
 default = []
+thread-local = ["dep:thread_local"]
 paracord = ["dep:paracord"]
 lasso = ["dep:lasso"]
 indexmap = ["dep:indexmap"]
@@ -24,6 +25,7 @@ rustc-hash = "2"
 hashbrown = { version = "0.15" }
 parking_lot = "0.12"
 crossbeam-utils = "0.8.0"
+thread_local = { version = "1.1.10", optional = true }
 
 measured-derive = { path = "../derive", version = "0.1.0" }
 

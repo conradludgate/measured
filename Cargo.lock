@@ -656,6 +656,7 @@ dependencies = [
  "prometheus-client",
  "rand",
  "rustc-hash",
+ "thread_local",
  "zmij",
 ]
 
@@ -1430,6 +1431,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
