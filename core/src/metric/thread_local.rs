@@ -10,8 +10,8 @@
 //! use measured::ThreadLocalCounter;
 //!
 //! let requests = ThreadLocalCounter::new();
-//! requests.local().inc();
-//! assert_eq!(requests.get_metric().get(), 1);
+//! requests.inc();
+//! assert_eq!(requests.get(), 1);
 //! ```
 
 use ::thread_local::ThreadLocal;
@@ -22,7 +22,7 @@ use super::group::{Encoding, HistogramExtras, MetricKind, SampleExtras};
 use super::histogram::{HistogramSample, HistogramState, Thresholds};
 use super::name::MetricNameEncoder;
 use super::{Metric, MetricEncoding, MetricLockGuard, MetricLockGuardRepr, MetricType, MetricVec};
-use crate::LabelGroup;
+use crate::label::{LabelGroup, LabelGroupSet};
 
 /// A counter with a separate shard per writing thread.
 pub type ThreadLocalCounter = Metric<ThreadLocalState<CounterState>>;
@@ -63,7 +63,53 @@ impl<M: MetricType + Send> MetricLockGuard<'_, ThreadLocalState<M>> {
     }
 }
 
+impl ThreadLocalCounter {
+    /// Increment this thread's shard by one.
+    pub fn inc(&self) {
+        self.local().inc();
+    }
+
+    /// Increment this thread's shard by `x`.
+    pub fn inc_by(&self, x: u64) {
+        self.local().inc_by(x);
+    }
+
+    /// Sum the counter across all threads.
+    pub fn get(&self) -> u64 {
+        self.get_metric().get()
+    }
+}
+
+impl<L: LabelGroupSet> ThreadLocalCounterVec<L> {
+    /// Increment the counter for this label group by one.
+    pub fn inc(&self, label: L::Group<'_>) {
+        self.get_metric(self.with_labels(label)).inc();
+    }
+
+    /// Increment the counter for this label group by `x`.
+    pub fn inc_by(&self, label: L::Group<'_>, x: u64) {
+        self.get_metric(self.with_labels(label)).inc_by(x);
+    }
+
+    /// Sum all shards for this label group. A missing series returns zero without creating it.
+    pub fn get(&self, label: L::Group<'_>) -> u64 {
+        self.find_labels(label)
+            .and_then(|id| self.find_metric(id))
+            .map_or(0, |metric| metric.get())
+    }
+}
+
 impl ThreadLocalState<CounterState> {
+    /// Increment this thread's shard by one.
+    pub fn inc(&self) {
+        self.inc_by(1);
+    }
+
+    /// Increment this thread's shard by `x`.
+    pub fn inc_by(&self, x: u64) {
+        self.shards.get_or_default().inc_by(x);
+    }
+
     /// Sum the shards, wrapping on overflow like an ordinary counter.
     pub fn get(&self) -> u64 {
         self.shards
@@ -83,6 +129,40 @@ impl MetricEncoding for ThreadLocalState<CounterState> {
         enc: &mut E,
     ) -> Result<(), E::Err> {
         enc.write_counter(name, labels, self.get(), SampleExtras::NONE)
+    }
+}
+
+impl<const N: usize> ThreadLocalHistogram<N> {
+    /// Record an observation on this thread's shard.
+    pub fn observe(&self, x: f64) {
+        self.local().observe(x);
+    }
+
+    /// Combine the snapshots of all shards, sampling one shard at a time.
+    pub fn sample(&self) -> HistogramSample<N> {
+        self.get_metric().sample()
+    }
+}
+
+impl<L: LabelGroupSet, const N: usize> ThreadLocalHistogramVec<L, N> {
+    /// Record an observation for this label group on this thread's shard.
+    pub fn observe(&self, label: L::Group<'_>, x: f64) {
+        self.get_metric(self.with_labels(label)).observe(x);
+    }
+
+    /// Combine all shards for this label group. A missing series returns an empty sample
+    /// without creating it.
+    pub fn sample(&self, label: L::Group<'_>) -> HistogramSample<N> {
+        self.find_labels(label)
+            .and_then(|id| self.find_metric(id))
+            .map_or_else(HistogramSample::default, |metric| metric.sample())
+    }
+}
+
+impl<const N: usize> MetricLockGuard<'_, ThreadLocalState<HistogramState<N>>> {
+    /// Record an observation on this thread's shard.
+    pub fn observe(self, x: f64) {
+        self.local().observe(x);
     }
 }
 

@@ -57,10 +57,7 @@ fn measured_thread_local(bencher: Bencher) {
     bencher
         .with_inputs(|| RNG.with(|rng| get(&mut *rng.borrow_mut())))
         .bench_values(|(kind, route)| {
-            counter_vec
-                .get_metric(counter_vec.with_labels(Error { kind, route }))
-                .local()
-                .inc();
+            counter_vec.inc(Error { kind, route });
         });
 }
 
@@ -230,7 +227,7 @@ mod no_cardinality {
     #[divan::bench]
     fn thread_local(bencher: Bencher) {
         let counter = ThreadLocalCounter::new();
-        bencher.bench(|| counter.local().inc());
+        bencher.bench(|| counter.inc());
     }
 }
 
@@ -239,8 +236,8 @@ mod no_cardinality {
 fn thread_local_read(bencher: Bencher, writers: usize) {
     use measured::ThreadLocalCounter;
     let counter = ThreadLocalCounter::new();
-    support::populate_shards(writers, || counter.local().inc());
-    bencher.bench(|| counter.get_metric().get());
+    support::populate_shards(writers, || counter.inc());
+    bencher.bench(|| counter.get());
 }
 
 #[cfg(feature = "thread-local")]
