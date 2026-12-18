@@ -90,6 +90,11 @@ jobs:
           sudo apt-get install --yes protobuf-compiler
       - run: cargo check --workspace --all-targets --locked ${{ matrix.features }}
       - run: cargo test --workspace --locked ${{ matrix.features }}
+      - name: Model histogram locking with Loom
+        if: matrix.mode == 'default'
+        env:
+          RUSTFLAGS: --cfg loom
+        run: cargo test -p measured --test histogram_loom --release --locked
       - name: Test release-mode counter validation
         if: matrix.features == '--all-features'
         run: cargo test -p measured --all-features --release --test regressions --locked
