@@ -688,7 +688,7 @@ checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
 
 [[package]]
 name = "measured"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "crossbeam-utils",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "measured-process"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "measured",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "measured-prometheus-protobuf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ahash",
  "bytes",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "measured-prometheus-text"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "measured",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "measured-tokio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "measured",
  "measured-prometheus-protobuf",

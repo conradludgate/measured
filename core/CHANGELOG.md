@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/conradludgate/measured/compare/measured-v0.1.0...measured-v0.2.0) - 2026-12-18
+
+### Added
+
+- expose standard counter and histogram methods on thread-local metrics
+- add opt-in thread-local counters and histograms
+
+### Other
+
+- model histogram locking with Loom
+- reserve shared histogram observations with fetch_add
+- keep the histogram lock and sum together
+- allow exclusive and shared histogram observations
+- compare shared and thread-local metrics under contention
+- explain name wrapper cast invariants
+
 ## [0.1.0](https://github.com/conradludgate/measured/compare/measured-v0.0.25...measured-v0.1.0) - 2026-10-26
 
 ### Fixed
