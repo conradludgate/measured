@@ -13,6 +13,7 @@ use crate::label::{LabelGroup, LabelGroupSet};
 use crate::{GaugeHistogram, GaugeHistogramVec, Histogram, HistogramVec};
 
 mod lock;
+mod lock_sync;
 
 /// A consistent snapshot of the state of a histogram. See [`HistogramState::sample`].
 #[derive(Clone, Copy, Debug, PartialEq)]

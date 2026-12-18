@@ -1,10 +1,19 @@
 //! Observations can run alone or concurrently. A sampler closes admission
 //! before waiting for observations to drain, so a busy series can be scraped.
+//!
+//! Only an idle lock can become exclusive. A shared observer increments the
+//! count before checking the previous flags. If a sampler set SCRAPE first,
+//! that observer rolls back without touching the payload. Otherwise the
+//! sampler sees the reservation and waits for it to drain.
+//!
+//! Every state change is a read-modify-write, so the acquire that observes
+//! the drained count synchronizes with every observer's release, even when
+//! a different observer left last. The sampler releases SCRAPE only after
+//! copying the payload. WAITING is a wake-up hint, never permission to enter.
 
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-use parking_lot::{Condvar, Mutex};
+use super::lock_sync::{AtomicUsize, SPINS, park, queue};
 
 // Each shared reservation contributes SHARED until its guard drops. A
 // reservation can briefly coexist with EXCLUSIVE or SCRAPE during rollback.
@@ -80,7 +89,7 @@ impl Lock {
     }
 
     #[inline(always)]
-    fn try_shared(&self) -> Option<Guard<'_>> {
+    pub(super) fn try_shared(&self) -> Option<Guard<'_>> {
         // The returned state decides admission. An exclusive observer or a
         // sampler may have won the race since the last check. In that case
         // dropping the reservation must wake a sampler if we were last out.
@@ -103,26 +112,17 @@ impl Lock {
         }
     }
 
-    // Share parking space across histograms. Collisions only cause extra
-    // wakeups, since every waiter rechecks its own state under the mutex.
-    fn queue(&self) -> &'static (Mutex<()>, Condvar) {
-        static QUEUES: [(Mutex<()>, Condvar); 64] = [const { (Mutex::new(()), Condvar::new()) }; 64];
-        let index = std::ptr::from_ref(self).addr() / size_of::<Self>();
-        &QUEUES[index % QUEUES.len()]
-    }
-
     #[cold]
     fn wait(&self, mask: usize) {
         // Give active observations time to drain before parking the sampler.
-        for _ in 0..512 {
+        for _ in 0..SPINS {
             if self.state.load(Acquire) & mask == 0 {
                 return;
             }
             std::hint::spin_loop();
         }
 
-        let (mutex, ready) = self.queue();
-        let mut guard = mutex.lock();
+        let (mut guard, ready) = queue(self);
         // Register only while blocked. A releaser seeing WAITING takes
         // the same mutex before notifying, closing the check-to-sleep gap.
         while self
@@ -132,20 +132,19 @@ impl Lock {
             })
             .is_ok()
         {
-            ready.wait(&mut guard);
+            guard = park(ready, guard);
         }
     }
 
     #[cold]
     fn wake(&self) {
-        let (mutex, ready) = self.queue();
-        let _guard = mutex.lock();
+        let (_guard, ready) = queue(self);
         self.state.fetch_and(!WAITING, Relaxed);
         ready.notify_all();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::thread;

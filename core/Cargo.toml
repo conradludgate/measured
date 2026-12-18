@@ -76,3 +76,9 @@ required-features = ["paracord"]
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
