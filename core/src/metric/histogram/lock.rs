@@ -6,14 +6,14 @@ use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 use parking_lot::{Condvar, Mutex};
 
-// The low bits hold either EXCLUSIVE or a multiple of SHARED. The top two
-// flags are independent of the observation count.
+// Each shared reservation contributes SHARED until its guard drops. A
+// reservation can briefly coexist with EXCLUSIVE or SCRAPE during rollback.
 const EXCLUSIVE: usize = 1;
 const SHARED: usize = 2;
 const WAITING: usize = 1 << (usize::BITS - 1);
 const SCRAPE: usize = WAITING >> 1;
 const ACTIVE: usize = SCRAPE - 1;
-const MAX_BACKOFF: usize = 16;
+const BLOCKED: usize = EXCLUSIVE | SCRAPE;
 
 #[derive(Default)]
 pub(super) struct Lock {
@@ -48,7 +48,9 @@ impl Drop for Guard<'_> {
         // All state changes are RMWs. An acquiring sampler sees the releases
         // of every observer in the group when the last observer leaves.
         let previous = self.lock.state.fetch_sub(self.mode, Release);
-        if previous & WAITING != 0 && (previous - self.mode) & ACTIVE == 0 {
+        // A rejected reservation may still be rolling back when EXCLUSIVE
+        // or SCRAPE clears. Wake observers then, even if the count is nonzero.
+        if previous & WAITING != 0 && (self.mode != SHARED || (previous - SHARED) & ACTIVE == 0) {
             self.lock.wake();
         }
     }
@@ -57,31 +59,34 @@ impl Drop for Guard<'_> {
 impl Lock {
     #[inline(always)]
     pub(super) fn observe(&self) -> Guard<'_> {
-        let mut state = 0;
-        let mut mode = EXCLUSIVE;
-        let mut backoff = 1;
-        loop {
-            if state & (EXCLUSIVE | SCRAPE) != 0 {
-                self.wait(EXCLUSIVE | SCRAPE);
-            } else {
-                assert!(state & ACTIVE <= ACTIVE - mode);
-                if self
-                    .state
-                    .compare_exchange_weak(state, state + mode, Acquire, Relaxed)
-                    .is_ok()
-                {
-                    return Guard { lock: self, mode };
-                }
+        let state = match self
+            .state
+            .compare_exchange_weak(0, EXCLUSIVE, Acquire, Relaxed)
+        {
+            Ok(_) => return Guard { lock: self, mode: EXCLUSIVE },
+            Err(state) => state,
+        };
 
-                // After a collision, allow other observers to join this group.
-                mode = SHARED;
-                for _ in 0..backoff {
-                    std::hint::spin_loop();
-                }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-            }
-            state = self.state.load(Relaxed);
+        std::hint::spin_loop();
+        if state & BLOCKED != 0 {
+            self.wait(BLOCKED);
         }
+        loop {
+            if let Some(guard) = self.try_shared() {
+                return guard;
+            }
+            self.wait(BLOCKED);
+        }
+    }
+
+    #[inline(always)]
+    fn try_shared(&self) -> Option<Guard<'_>> {
+        // The returned state decides admission. An exclusive observer or a
+        // sampler may have won the race since the last check. In that case
+        // dropping the reservation must wake a sampler if we were last out.
+        let state = self.state.fetch_add(SHARED, Acquire);
+        let guard = Guard { lock: self, mode: SHARED };
+        (state & BLOCKED == 0).then_some(guard)
     }
 
     #[inline(always)]
@@ -146,6 +151,40 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn shared_reservations_respect_exclusive_observers_and_scrapes() {
+        let lock = Lock::default();
+        let observer = lock.observe();
+        assert!(observer.exclusive());
+        assert!(lock.try_shared().is_none());
+        assert_eq!(lock.state.load(Relaxed), EXCLUSIVE);
+        drop(observer);
+
+        let sample = lock.sample();
+        assert!(lock.try_shared().is_none());
+        assert_eq!(lock.state.load(Relaxed), SCRAPE);
+        drop(sample);
+
+        let first = lock.try_shared().unwrap();
+        let second = lock.try_shared().unwrap();
+        assert_eq!(lock.state.load(Relaxed), 2 * SHARED);
+        drop((first, second));
+        assert_eq!(lock.state.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn releasing_a_blocker_wakes_waiters_before_rollback() {
+        let lock = Lock::default();
+        for mode in [EXCLUSIVE, SCRAPE] {
+            // Pause a rejected reservation between fetch_add and guard drop.
+            lock.state.store(mode | WAITING | SHARED, Relaxed);
+            drop(Guard { lock: &lock, mode });
+            assert_eq!(lock.state.load(Relaxed), SHARED);
+            drop(Guard { lock: &lock, mode: SHARED });
+            assert_eq!(lock.state.load(Relaxed), 0);
+        }
+    }
 
     #[test]
     fn pending_sample_precedes_a_waiting_observer() {
