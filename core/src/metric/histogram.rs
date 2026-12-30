@@ -12,9 +12,6 @@ use super::{MetricEncoding, MetricLockGuard, MetricMut, MetricType};
 use crate::label::{LabelGroup, LabelGroupSet};
 use crate::{GaugeHistogram, GaugeHistogramVec, Histogram, HistogramVec};
 
-mod lock;
-mod lock_sync;
-
 /// A consistent snapshot of the state of a histogram. See [`HistogramState::sample`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -43,48 +40,66 @@ impl<const N: usize> HistogramSample<N> {
 }
 
 /// The state of a histogram.
-// Keep the lock and sum in the same 16-byte block.
 #[repr(C, align(16))]
 pub struct HistogramState<const N: usize> {
-    lock: lock::Lock,
+    inner: RwLock<HistogramStateInner<N>>,
+}
+
+// Guards never escape, and no user code or fallible operation runs between
+// updating the bucket and the sum.
+impl<const N: usize> std::panic::RefUnwindSafe for HistogramState<N> {}
+
+// Keep the sum next to the lock word.
+#[repr(C)]
+struct HistogramStateInner<const N: usize> {
     sum: AtomicF64,
     buckets: [AtomicU64; N],
     inf: AtomicU64,
 }
 
-#[test]
-fn lock_and_sum_fit_in_one_aligned_block() {
-    type State = HistogramState<8>;
-    assert_eq!(align_of::<State>(), 16);
-    assert_eq!(std::mem::offset_of!(State, lock), 0);
-    assert!(std::mem::offset_of!(State, sum) + size_of::<AtomicF64>() <= 16);
+impl<const N: usize> HistogramStateInner<N> {
+    #[inline]
+    fn observe(&mut self, bucket: usize, x: f64) {
+        let count = self
+            .buckets
+            .get_mut(bucket)
+            .unwrap_or(&mut self.inf)
+            .get_mut();
+        *count = count.wrapping_add(1);
+        let sum = self.sum.get_ex();
+        self.sum.set_mut(sum + x);
+    }
 }
 
 impl<const N: usize> HistogramState<N> {
-    /// Add a single observation to the [`Histogram`].
-    fn observe_mut(&mut self, bucket: usize, x: f64) {
-        assert!(bucket <= N);
-        if bucket < N {
-            *self.buckets[bucket].get_mut() += 1;
-        } else {
-            *self.inf.get_mut() += 1;
-        }
-        let v = self.sum.get_ex();
-        self.sum.set_mut(v + x);
-    }
-
     /// Take a consistent snapshot of the histogram.
     ///
     /// This blocks new observations and waits for active ones to finish before
     /// copying the buckets and sum.
     pub fn sample(&self) -> HistogramSample<N> {
-        let _guard = self.lock.sample();
+        let mut inner = self.inner.write();
         HistogramSample {
-            buckets: core::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
-            inf: self.inf.load(Ordering::Relaxed),
-            sum: self.sum.get(),
+            buckets: core::array::from_fn(|i| *inner.buckets[i].get_mut()),
+            inf: *inner.inf.get_mut(),
+            sum: inner.sum.get_ex(),
         }
     }
+}
+
+#[test]
+fn shared_observations_update_buckets_and_sum() {
+    let state = HistogramState::default();
+    let thresholds = Thresholds::with_buckets([1.0]);
+    // Holding a read guard forces both observations down the shared path.
+    let guard = state.inner.read();
+    assert_eq!(state.observe_with(&thresholds, 0.5), 0);
+    assert_eq!(state.observe_with(&thresholds, 2.0), 1);
+    drop(guard);
+
+    assert_eq!(
+        state.sample(),
+        HistogramSample { buckets: [1], inf: 1, sum: 2.5 }
+    );
 }
 
 /// A shared ref to an individual histogram
@@ -97,10 +112,11 @@ impl<const N: usize> Default for HistogramState<N> {
         #[allow(clippy::declare_interior_mutable_const)]
         const ZERO: AtomicU64 = AtomicU64::new(0);
         Self {
-            lock: lock::Lock::default(),
-            sum: AtomicF64::ZERO,
-            buckets: [ZERO; N],
-            inf: ZERO,
+            inner: RwLock::new(HistogramStateInner {
+                sum: AtomicF64::ZERO,
+                buckets: [ZERO; N],
+                inf: ZERO,
+            }),
         }
     }
 }
@@ -200,18 +216,22 @@ impl<const N: usize> HistogramState<N> {
     /// `N` is the `+Inf` bucket.
     pub(crate) fn observe_with(&self, thresholds: &Thresholds<N>, x: f64) -> usize {
         let bucket = thresholds.bucket(x);
-        let guard = self.lock.observe();
-        let count = self.buckets.get(bucket).unwrap_or(&self.inf);
-        if guard.exclusive() {
-            count.store(
-                count.load(Ordering::Relaxed).wrapping_add(1),
-                Ordering::Relaxed,
-            );
-            self.sum.set(self.sum.get() + x);
+        if let Some(mut inner) = self.inner.try_write() {
+            inner.observe(bucket, x);
         } else {
+            // Give an exclusive observer a short head start before joining
+            // the shared path. Readers can proceed together immediately.
+            if self.inner.is_locked_exclusive() {
+                for _ in 0..4 {
+                    std::hint::spin_loop();
+                }
+            }
+            // Shared observers update atomically. The guard keeps a sampler
+            // from seeing the bucket increment without the corresponding sum.
+            let inner = self.inner.read();
+            let count = inner.buckets.get(bucket).unwrap_or(&inner.inf);
             count.fetch_add(1, Ordering::Relaxed);
-            // The lock provides observation ordering; the sum needs atomicity only.
-            self.sum.inc_by_relaxed(x);
+            inner.sum.inc_by_relaxed(x);
         }
         bucket
     }
@@ -240,7 +260,7 @@ impl<const N: usize> HistogramMut<'_, N> {
     /// Add a single observation to the [`Histogram`].
     pub fn observe(mut self, x: f64) {
         let bucket = self.metadata().bucket(x);
-        self.observe_mut(bucket, x);
+        self.inner.get_mut().observe(bucket, x);
     }
 
     /// Observe the duration in seconds
